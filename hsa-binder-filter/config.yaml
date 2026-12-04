@@ -1,0 +1,231 @@
+# HSA de novo binder filtering pipeline — configuration
+#
+# Every threshold the pipeline applies lives here. Nothing is hardcoded in src/.
+# Values marked SPEC are from the original brief; values marked PROPOSED are my
+# Phase 1 recommendations with the rationale in docs/PHASE1_PLAN.md.
+# Nothing here is final until Phase 1 is signed off.
+
+meta:
+  project: hsa-binder-filter
+  reference_pdb: 8Z8V
+  reference_chains:
+    target: A        # human serum albumin, mature numbering 1-585
+    binder: B        # ALB8:VHH in the reference; the design in our complexes
+  numbering: mature_hsa_1_585   # verified against PDBe: author == seq_id, offset 0
+
+# ---------------------------------------------------------------------------
+# Predictor conventions
+# ---------------------------------------------------------------------------
+predictors:
+  boltz2:
+    enabled: true
+    plddt_scale: auto          # auto | 0_1 | 0_100  (Boltz reports 0-1)
+    pae_cutoff: 10.0           # A  — IPSAE2 default, used in its AF3/Boltz-2 validation
+    dist_cutoff: 10.0          # A  — contact definition for interface counting
+    glob:
+      structure: "predictions/*/*_model_*.cif"
+      confidence: "predictions/*/confidence_*_model_*.json"
+      pae: "predictions/*/pae_*_model_*.npz"
+      plddt: "predictions/*/plddt_*_model_*.npz"
+    confidence_keys:
+      ptm: ptm
+      iptm: iptm
+      complex_plddt: complex_plddt
+      complex_iplddt: complex_iplddt
+      chains_ptm: chains_ptm
+      pair_chains_iptm: pair_chains_iptm
+    # pair_chains_iptm / chains_ptm are keyed by chain INDEX as a string,
+    # not by chain letter. Index -> letter comes from CIF chain order.
+
+  alphafold2:
+    enabled: true
+    flavour: colabfold         # colabfold | af2_multimer | initial_guess  <- CONFIRM
+    plddt_scale: auto          # ColabFold reports 0-100
+    pae_cutoff: 15.0           # project convention for AF2; see plan section 1
+    dist_cutoff: 15.0
+    glob:
+      structure: "*_unrelaxed_rank_*.pdb"
+      scores: "*_scores_rank_*.json"
+
+  esmfold2:
+    enabled: true
+    plddt_scale: auto          # most wrappers report 0-1
+    monomer_only: true         # no interchain PAE; binder fold validation only
+    glob:
+      structure: "*.pdb"
+      scores: "*.json"
+
+ipsae:
+  backend: wrap                # wrap | native   (wrap = colbyford/IPSAE Python API)
+  verify_against_native: true  # run both and assert agreement in tests
+  gate_metric: ipsae_min       # NOTE: min is NOT the published ipSAE; see plan section 1
+  record_metrics:
+    - ipsae                    # published value = max of the two directions
+    - ipsae_min
+    - ipsae_max
+    - ipsae_d0chn
+    - ipsae_d0dom
+    - ipae
+    - n0
+  d0_protein_min: 1.0          # d0 = max(1.0, 1.24 * cbrt(n0 - 15) - 1.8)
+
+# ---------------------------------------------------------------------------
+# Stage 1 — primary confidence and interface
+# ---------------------------------------------------------------------------
+stage1:
+  binder_plddt_mean: 90.0           # SPEC. internal scale is always 0-100
+  binder_plddt_min_residue_flag: 70.0   # SPEC. flag, not reject
+  iptm: 0.85                        # SPEC
+  iptm_elite: 0.90                  # SPEC
+  ipsae_min: 0.55                   # PROPOSED (SPEC was 0.70) — see plan section 1
+  ipsae_min_elite: 0.65             # PROPOSED (SPEC was 0.78)
+  interface_contacts_min: 20        # SPEC
+  contact_definition: heavy_atom    # heavy_atom | ca_ca
+  contact_distance: 10.0            # A
+  calibrate_mode: false             # true = report only, apply no Stage 1 gate
+
+# ---------------------------------------------------------------------------
+# Stage 2 — ensemble refold consensus
+# ---------------------------------------------------------------------------
+stage2:
+  monomer_ca_rmsd_max: 1.5          # SPEC. binder monomer, Boltz-2 vs AF2 vs ESMFold2
+  interface_ca_rmsd_max: 2.0        # SPEC. Boltz-2 vs AF2 only
+  designed_vs_refold_rmsd_max: 2.0  # ADDED. refold must match the DESIGNED backbone
+  require_same_epitope: true        # ADDED. predictors must agree on where it binds
+  epitope_jaccard_min: 0.5
+
+# ---------------------------------------------------------------------------
+# Stage 3 — biology-informed and developability
+# ---------------------------------------------------------------------------
+# HSA sites in mature numbering 1-585. RSA values are measured on 8Z8V chain A
+# (Shrake-Rupley, Tien et al. 2013 max-ASA reference) by scripts/derive_hsa_sites.py.
+hsa:
+  domains:
+    I:   [1, 195]
+    II:  [196, 383]
+    III: [384, 585]
+
+  unobserved_in_8z8v: [[1, 3], [79, 87]]   # flag contacts here, do not reject
+
+  # --- 3a. Hard exclusion: FcRn recycling site. Exposed (median RSA 24.5%). ---
+  fcrn_site:
+    mode: hard_reject
+    min_distance: 5.0               # A, heavy atom
+    residues: [464, 510, 535, 565]
+    c_terminus: [573, 585]          # intact C-term required for normal half-life
+    note: "His464 DIIIa, His510 interdomain loop, His535 DIIIb, Glu565"
+
+  # --- 3b. Pocket occlusion: ΔSASA, not distance. Pockets are buried. ---
+  drug_pockets:
+    mode: occlusion
+    max_fractional_occlusion: 0.25  # reject if pocket mouth loses >25% of its area
+    portal_rsa_floor: 10.0          # only apo-exposed residues count toward the portal
+    pockets:
+      sudlow_I_FA7:                 # subdomain IIA, warfarin. median RSA 12.3%
+        residues: [150, 195, 199, 214, 218, 219, 222, 238, 242, 257]
+      sudlow_II_FA3_FA4:            # subdomain IIIA, ibuprofen. median RSA 6.3%
+        residues: [342, 348, 410, 411, 414, 485, 489]
+      FA1_heme:                     # subdomain IB. median RSA 22.0%
+        residues: [114, 138, 146, 161, 190]
+    fatty_acid_sites_note: >
+      FA1 subdomain IB; FA2 at the IA-IIA interface; FA3-FA4 in IIIA (= Sudlow II);
+      FA5 in IIIB; FA6 at the IIA-IIB interface; FA7 in IIA (= Sudlow I).
+      Naming of Sudlow I vs II is inconsistent in the literature; this config uses
+      the dominant convention: Sudlow I = IIA = FA7, Sudlow II = IIIA = FA3-FA4.
+
+  # --- Flag only ---
+  metal_sites:
+    mode: flag
+    n_terminal_cu_ni: [1, 4]        # Asp1-Ala2-His3-Lys4; 1-3 unobserved in 8Z8V
+    cd_zn_interface: [24, 99, 247]
+  cys34_free_thiol:
+    mode: flag
+    residues: [34]
+
+  # --- Positive control: validated epitope, scored as a BONUS not a filter ---
+  alb8_epitope:
+    mode: bonus
+    residues: [313, 314, 316, 317, 319, 320, 321, 323, 361, 362, 363, 364, 365, 366]
+    computed_at: 4.5                # A, heavy atom, from 8Z8V
+    subdomain: IIB
+    median_rsa: 41.7
+    note: >
+      Epitope of ALB8, the anti-albumin VHH arm of ozoralizumab (approved anti-TNFa
+      nanobody) and of sonelokimab. Clinically precedented for half-life extension
+      with a fused payload. Overlap raises rank; it never rejects.
+
+termini:
+  payload_fusion_check: true
+  terminal_window: 3                # first/last N residues
+  min_relative_sasa: 40.0           # SPEC
+  min_distance_to_target: 8.0       # A, SPEC
+  require_exit_vector: true         # ADDED: clear cone pointing away from target
+  exit_cone_half_angle: 45.0        # degrees
+  exit_cone_length: 12.0            # A
+  require_either_terminus: true     # N or C passing is enough
+
+developability:
+  max_asa_reference: tien2013       # naming the reference is mandatory; RSA is
+                                    # meaningless without it
+  sasa_algorithm: shrake_rupley
+  sasa_points: 200
+  mode: rank                        # rank | gate — these proxies are weak, do not gate
+  sequence_metrics: [gravy, instability_index, net_charge_ph74, pi, aromaticity,
+                     max_hydrophobic_run, low_complexity_fraction]
+  structure_metrics: [sap_score, exposed_hydrophobic_fraction,
+                      largest_hydrophobic_patch, unsatisfied_buried_polar]
+  sap:
+    radius: 8.0                     # A, Voynov 2009
+    hydrophobicity_scale: black_mould_normalised_gly0
+  esm2_pseudo_log_likelihood:
+    enabled: true
+    model: esm2_t33_650M_UR50D
+
+immunogenicity:
+  mode: flag                        # flag | rank | gate — never gate; weakest evidence
+  backend: netmhciipan              # netmhciipan | iedb_mhcii | heuristic | oasis
+  oasis_note: >
+    OASis/BioPhi assume an antibody with identifiable VH/VL framework and CDRs.
+    Valid only if the binder is a VHH scaffold; meaningless for a de novo
+    miniprotein. CONFIRM scaffold type before enabling.
+  netmhciipan:
+    binary: null                    # set to local path; absent -> NOT_ASSESSED
+    peptide_length: 15
+    strong_binder_rank: 2.0
+    weak_binder_rank: 10.0
+    allele_panel: [DRB1_0101, DRB1_0301, DRB1_0401, DRB1_0701, DRB1_1101,
+                   DRB1_1301, DRB1_1501, DRB3_0101, DRB4_0101, DRB5_0101]
+
+# ---------------------------------------------------------------------------
+# Stage 4 — preclinical and clinical translation
+# ---------------------------------------------------------------------------
+stage4:
+  cross_species:
+    ipsae_min_all_species: 0.75     # SPEC
+    three_way_ca_rmsd_max: 1.5      # SPEC
+    species: [human, mouse, rhesus] # CONFIRM: cyno is better precedented for ALB8
+  off_target:
+    # Unrelated proteins: absolute gate is meaningful.
+    unrelated:
+      ipsae_min_max_allowed: 0.25   # SPEC
+      targets: [transferrin, igg1_fc, alpha_1_antitrypsin]
+    # Albumin-family homologs: same fold, so absolute gate is the wrong test.
+    # Score the selectivity margin instead.  PROPOSED — see plan section 5.
+    homologs:
+      mode: margin
+      min_margin: 0.25              # ipsae_min(HSA) - ipsae_min(off-target)
+      targets: [afp, afamin, dbp_gc]
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+output:
+  dir: results
+  master_table: filtered_candidates.csv
+  master_table_parquet: filtered_candidates.parquet
+  funnel_summary: funnel_summary.json
+  top_designs_dir: top_designs
+  top_n: 20
+  copy_mode: symlink                # symlink | copy
+  write_resolved_config: true       # the exact config used, next to the results
+  rank_by: [ipsae_min, iptm, binder_plddt_mean, epitope_overlap_alb8, sap_score]
